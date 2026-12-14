@@ -41,3 +41,26 @@ CrossOver's bundled Wine binary on its own. Nothing else to configure.
 
 Blender → Preferences → Add-ons → Install... → select the addon `.zip` →
 enable it.
+
+## What this fork adds
+
+### Edit a single FMDL
+
+No need for a second Blender with the old pes-fmdl addon: **File → Import → PES FMDL (.fmdl)** and
+**File → Export → PES FMDL (.fmdl)** open and save one model on its own. The same two buttons,
+**Import FMDL** and **Export FMDL**, sit in the addon's panel in the Scene tab.
+
+* Import takes several files at once. When the `.fmdl` sits inside a stadium folder (for example
+  unpacked from `Asset/model/bg/st009/#Win/st009.fpk`), its textures are found in that stadium's
+  `sourceimages/.../#windx11` folders. An existing `.dds` is used as is; an `.ftex` is converted into
+  Blender's temporary folder, so nothing is written into the stadium. For a model outside a stadium,
+  set **Texture folder** in the import options.
+* Export works with any part of an imported model selected, and starts at the file it came from.
+
+### Borrowed textures no longer block an export
+
+The stadium export used to stop with "Stadium ID doesn't match" whenever a texture came from another
+stadium's folder, and even for shared folders like `common/standsFlag`, because any path containing
+"st" counted. Now only real stadium IDs (`st` plus three digits) are looked at, nothing is blocked,
+and textures borrowed from other stadiums are listed in the System Console, so you know which
+stadiums need to be installed for them to show in-game.

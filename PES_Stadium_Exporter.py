@@ -948,57 +948,55 @@ def Create_Parent_Part(self, context):
 	return 1
 
 def checkStadiumID(context, isParent):
+    """Lists textures that come from another stadium's folder. It never stops an export.
 
-    stid = context.scene.STID
+    Borrowing a texture from another stadium (st006's stand texture in st009, say) is normal,
+    and the game finds it as long as that stadium's files are installed. So this only prints a
+    note to the System Console and always returns False, which lets every export carry on.
+    (It used to cancel the export, and it matched any path that merely contained "st", which
+    caught shared folders such as common/standsFlag and common/staff too.)
+    """
+    stid = context.scene.STID.lower()
     part_info = context.scene.part_info
-
-    def check_mesh_object(mesh_obj, parent_chain):
-        """Check texture ID inside mesh material nodes."""
-        mat = mesh_obj.active_material
-        if not mat or not mat.node_tree:
-            return False
-
-        for node in mat.node_tree.nodes:
-            if node.type == "TEX_IMAGE":
-                tex = node.fmdl_texture_directory
-                if "st" in tex and stid not in tex:
-
-                    print("\nStadium ID isn't match!!")
-                    print("Some stadium IDs do not match in the node. "
-                          "Please check manually or swap all stadium IDs.\n")
-
-                    print("Check Object Chain: {} in Mesh ({}) at Node ({})"
-                          .format(" --> ".join(parent_chain), mesh_obj.name, node.name))
-
-                    return True
+    if part_info not in bpy.data.objects:
         return False
 
-    if isParent:
-        for level1 in bpy.data.objects[part_info].children:
-            if level1.type != "EMPTY":
-                continue
+    stadium_folder = re.compile(r"(?<![A-Za-z0-9])st[0-9]{3}(?![0-9])", re.IGNORECASE)
+    borrowed = []
 
+    def note_mesh(mesh_obj, parent_chain):
+        mat = mesh_obj.active_material
+        if not mat or not mat.node_tree:
+            return
+        for node in mat.node_tree.nodes:
+            if node.type != "TEX_IMAGE":
+                continue
+            ids = {found.lower() for found in stadium_folder.findall(node.fmdl_texture_directory or "")}
+            if ids and stid not in ids:
+                borrowed.append("{0} --> {1} at node ({2}): {3}{4}".format(
+                    " --> ".join(parent_chain), mesh_obj.name, node.name,
+                    node.fmdl_texture_directory, node.fmdl_texture_filename))
+
+    for level1 in bpy.data.objects[part_info].children:
+        if level1.type != "EMPTY":
+            continue
+        if isParent:
             for level2 in level1.children:
                 for level3 in level2.children:
                     if level3.type == "MESH":
-                        parent_chain = [part_info, level1.name, level2.name]
-                        if check_mesh_object(level3, parent_chain):
-                            return True
-
-        return False
-
-    else:
-        for level1 in bpy.data.objects[part_info].children:
-            if level1.type != "EMPTY":
-                continue
-
+                        note_mesh(level3, [part_info, level1.name, level2.name])
+        else:
             for mesh_obj in level1.children:
                 if mesh_obj.type == "MESH":
-                    parent_chain = [part_info, level1.name]
-                    if check_mesh_object(mesh_obj, parent_chain):
-                        return True
+                    note_mesh(mesh_obj, [part_info, level1.name])
 
-        return False
+    if borrowed:
+        print("\nNote: {0} texture(s) in {1} come from another stadium's folder, not {2}. "
+              "Exporting anyway; make sure those stadiums are installed in-game:".format(len(borrowed), part_info, stid))
+        for line in borrowed:
+            print("    " + line)
+        print()
+    return False
 
 
 def patchFieldToEnlighten(fox2XmlPath, stid):
@@ -1387,6 +1385,10 @@ class FMDL_21_PT_UIPanel(bpy.types.Panel):
 			row = box.row()
 			row.operator("main_parts.operator", text="Create Stadium Parts", icon="EMPTY_DATA")
 			row.operator("scene.operator", text="", icon="PRESET_NEW")
+			# Quick edits to one model, without loading the whole stadium.
+			row = box.row(align=True)
+			row.operator("import_scene.pes_single_fmdl", text="Import FMDL", icon="IMPORT")
+			row.operator("export_scene.pes_single_fmdl", text="Export FMDL", icon="EXPORT")
 			if ob and ob is not None:
 				blenderMaterial = context.active_object.active_material
 				if ob.name == "MAIN":
@@ -5856,7 +5858,267 @@ def FMDL_Mesh_Flags_invisible_set(self, enabled):
 		self.fmdl_shadow_enum |= 2
 	else:
 		self.fmdl_shadow_enum &= ~2
+# ---------------------------------------------------------------------------
+# Single FMDL import / export
+#
+# The stadium importers above already read and write .fmdl files, but only as
+# part of a whole stadium. These two menu entries (File > Import / Export >
+# PES FMDL) open one .fmdl on its own, using exactly the same code, so a quick
+# fix to a single model no longer needs a second copy of Blender with the old
+# pes-fmdl addon.
+# ---------------------------------------------------------------------------
+
+# Meshes that have no name of their own inside the .fmdl get "mesh_id_0",
+# "mesh_id_1" and so on. The exporter uses the same prefix to recognise them,
+# so the two have to agree.
+SINGLE_FMDL_MESH_ID = "mesh_id"
+
+
+def find_fmdl_root(obj):
+	"""Walk up from the selected object to the empty that holds the whole fmdl."""
+	while obj is not None:
+		if getattr(obj, "fmdl_file", False):
+			return obj
+		obj = obj.parent
+	return None
+
+
+import tempfile, zlib
+
+
+def stadium_roots_above(path):
+	"""Every folder above the .fmdl that holds an Asset folder: a released stadium, or a pack.
+
+	An .fmdl unpacked inside a stadium sits several levels below that stadium's own
+	Asset/model/bg/... tree, which is where its textures live.
+	"""
+	roots = []
+	folder = os.path.dirname(os.path.abspath(path))
+	while True:
+		if os.path.isdir(os.path.join(folder, "Asset")):
+			roots.append(folder)
+		parent = os.path.dirname(folder)
+		if parent == folder:
+			return roots
+		folder = parent
+
+
+def find_fmdl_texture(directory, filename, roots, extra_folder):
+	"""Where a texture named inside an .fmdl lives on disk, or None.
+
+	The model names its textures by their in-game path, e.g.
+	/Assets/pes16/model/bg/st009/sourceimages/tga/2710.tga, while a released stadium keeps
+	that texture as Asset/model/bg/st009/sourceimages/tga/#windx11/2710.ftex (plus a .dds
+	if the stadium importer has already converted it). A .dds wins over an .ftex.
+	"""
+	stem = os.path.splitext(os.path.basename(filename.replace('\\', '/')))[0]
+	parts = [p for p in directory.replace('\\', '/').split('/') if p]
+	if len(parts) >= 2 and parts[0].lower() == "assets" and parts[1].lower() == "pes16":
+		parts = ["Asset"] + parts[2:]
+
+	folders = []
+	if extra_folder:
+		folders += [extra_folder, os.path.join(extra_folder, "#windx11")]
+	for root in roots:
+		base = os.path.join(root, *parts)
+		folders += [os.path.join(base, "#windx11"), base]
+
+	for extension in (".dds", ".ftex", ".png", ".tga"):
+		for folder in folders:
+			candidate = os.path.join(folder, stem + extension)
+			if os.path.isfile(candidate):
+				return candidate
+	return None
+
+
+def show_fmdl_textures(root, fmdl_path, extra_folder):
+	"""Point the image nodes of a freshly imported .fmdl at its real textures.
+
+	.ftex files are converted to .dds in Blender's temporary folder, so nothing is written
+	into the stadium itself. Returns (found, missing) as two lists of texture names.
+	"""
+	roots = stadium_roots_above(fmdl_path)
+	cache = os.path.join(bpy.app.tempdir or tempfile.gettempdir(), "pes_fmdl_textures")
+	found, missing, done = [], [], set()
+
+	objects, waiting = [], [root]
+	while waiting:
+		obj = waiting.pop()
+		objects.append(obj)
+		waiting.extend(obj.children)
+
+	for obj in objects:
+		for slot in getattr(obj, "material_slots", []):
+			material = slot.material
+			if material is None or material.node_tree is None:
+				continue
+			for node in material.node_tree.nodes:
+				if node.type != 'TEX_IMAGE' or node.image is None or not node.fmdl_texture_filename:
+					continue
+				image = node.image
+				if image.name in done:
+					continue
+				done.add(image.name)
+
+				path = find_fmdl_texture(node.fmdl_texture_directory, node.fmdl_texture_filename, roots, extra_folder)
+				if path is None:
+					missing.append(node.fmdl_texture_filename)
+					continue
+				if path.lower().endswith(".ftex"):
+					os.makedirs(cache, exist_ok=True)
+					# The folder goes into the cache name too: two stadiums can both have a "Global.ftex".
+					tag = "%08x" % (zlib.crc32(os.path.dirname(path).encode("utf-8")) & 0xffffffff)
+					dds = os.path.join(cache, os.path.splitext(os.path.basename(path))[0] + "_" + tag + ".dds")
+					if not os.path.isfile(dds) or os.path.getmtime(dds) < os.path.getmtime(path):
+						try:
+							Ftex.ftexToDds(path, dds)
+						except Exception as error:
+							print("FMDL import: couldn't convert %s: %s" % (path, error))
+							missing.append(node.fmdl_texture_filename)
+							continue
+					path = dds
+
+				image.source = 'FILE'
+				image.filepath = path
+				image.reload()
+				found.append(node.fmdl_texture_filename)
+	return found, missing
+
+
+class PES_OT_Import_Single_Fmdl(bpy.types.Operator, bpy_extras.io_utils.ImportHelper):
+	"""Import one or more .fmdl models on their own, without a whole stadium"""
+	bl_idname = "import_scene.pes_single_fmdl"
+	bl_label = "Import PES FMDL"
+	bl_options = {'REGISTER', 'UNDO'}
+
+	filename_ext = ".fmdl"
+	filter_glob: StringProperty(default="*.fmdl", options={'HIDDEN'})
+	files: CollectionProperty(type=bpy.types.OperatorFileListElement, options={'HIDDEN', 'SKIP_SAVE'})
+	directory: StringProperty(subtype='DIR_PATH', options={'HIDDEN', 'SKIP_SAVE'})
+
+	load_textures: BoolProperty(name="Load textures", default=True,
+		description="Look for the model's textures next to the file and show them in Blender")
+	extensions_enabled: BoolProperty(name="FMDL extensions", default=True,
+		description="Read the extra data the stadium exporter writes (split meshes, kept vertex loops)")
+	all_bounding_boxes: BoolProperty(name="All bounding boxes", default=False,
+		description="Create a bounding box object for every mesh, not only the custom ones")
+	texture_folder: StringProperty(name="Texture folder", subtype='DIR_PATH', default="",
+		description="Only needed when the .fmdl isn't inside a stadium folder: a folder holding its .dds or .ftex textures")
+
+	@classmethod
+	def poll(cls, context):
+		return context.mode == "OBJECT"
+
+	def execute(self, context):
+		# Imported materials hang off three shader node groups kept in the addon's base file.
+		# The stadium importers bring them in first; a bare .fmdl needs them just the same.
+		node_group()
+
+		names = [f.name for f in self.files if f.name] or [os.path.basename(self.filepath)]
+		folder = self.directory or os.path.dirname(self.filepath)
+		imported = 0
+
+		for name in names:
+			path = os.path.join(folder, name)
+			stem = os.path.splitext(name)[0]
+
+			settings = IO.ImportSettings()
+			settings.enableExtensions = self.extensions_enabled
+			settings.enableVertexLoopPreservation = self.extensions_enabled
+			settings.enableMeshSplitting = self.extensions_enabled
+			# Textures are matched up after the import (show_fmdl_textures), which knows where a
+			# stadium keeps them. The generic lookup only searches next to the .fmdl itself.
+			settings.enableLoadTextures = False
+			settings.enableImportAllBoundingBoxes = self.all_bounding_boxes
+			settings.fixMeshsmooth = context.scene.fixmeshesmooth
+			settings.armatureName = "Skeleton_" + stem
+			settings.meshIdName = SINGLE_FMDL_MESH_ID
+			settings.texture_path = folder
+			settings.parents = ""
+
+			try:
+				fmdl = FmdlFile.FmdlFile()
+				fmdl.readFile(path)
+				root = IO.importFmdl(context, fmdl, path, settings)
+			except Exception as error:
+				self.report({'ERROR'}, "Couldn't import {0}: {1}".format(name, error))
+				continue
+
+			if self.load_textures:
+				found, missing = show_fmdl_textures(root, path, bpy.path.abspath(self.texture_folder) if self.texture_folder else "")
+				print("FMDL import: %s: %d textures shown, %d not found %s" % (name, len(found), len(missing), sorted(set(missing))))
+				if missing and not found:
+					self.report({'WARNING'}, "{0}: no textures found. If the .fmdl isn't inside a stadium folder, set \"Texture folder\" in the import options.".format(name))
+				elif missing:
+					self.report({'WARNING'}, "{0}: {1} of {2} textures not found (they may live in the game's own files).".format(name, len(set(missing)), len(set(found)) + len(set(missing))))
+
+			# Remember how it was read, so exporting writes it back the same way.
+			root.fmdl_export_extensions_enabled = settings.enableExtensions
+			root.fmdl_export_loop_preservation = settings.enableVertexLoopPreservation
+			root.fmdl_export_mesh_splitting = settings.enableMeshSplitting
+			imported += 1
+
+		if imported == 0:
+			return {'CANCELLED'}
+		self.report({'INFO'}, "Imported {0} fmdl file(s).".format(imported))
+		return {'FINISHED'}
+
+
+class PES_OT_Export_Single_Fmdl(bpy.types.Operator, bpy_extras.io_utils.ExportHelper):
+	"""Export the selected model back to a single .fmdl file"""
+	bl_idname = "export_scene.pes_single_fmdl"
+	bl_label = "Export PES FMDL"
+
+	filename_ext = ".fmdl"
+	filter_glob: StringProperty(default="*.fmdl", options={'HIDDEN'})
+
+	@classmethod
+	def poll(cls, context):
+		return context.mode == "OBJECT" and find_fmdl_root(context.active_object) is not None
+
+	def invoke(self, context, event):
+		# Start the save dialog at the file the model came from.
+		root = find_fmdl_root(context.active_object)
+		if root is not None and root.fmdl_filename:
+			self.filepath = root.fmdl_filename
+		return bpy_extras.io_utils.ExportHelper.invoke(self, context, event)
+
+	def execute(self, context):
+		root = find_fmdl_root(context.active_object)
+		if root is None:
+			self.report({'ERROR'}, "Select an imported fmdl model, or any part of one, first.")
+			return {'CANCELLED'}
+
+		settings = IO.ExportSettings()
+		settings.enableExtensions = root.fmdl_export_extensions_enabled
+		settings.enableVertexLoopPreservation = root.fmdl_export_loop_preservation
+		settings.enableMeshSplitting = root.fmdl_export_mesh_splitting
+		settings.meshIdName = SINGLE_FMDL_MESH_ID
+
+		try:
+			fmdl = IO.exportFmdl(context, root.name, settings)
+		except IO.FmdlExportError as error:
+			for line in error.errors:
+				print("FMDL export: " + line)
+			self.report({'ERROR'}, "Export failed: " + "; ".join(error.errors))
+			return {'CANCELLED'}
+
+		fmdl.writeFile(self.filepath)
+		self.report({'INFO'}, "Saved " + os.path.basename(self.filepath))
+		return {'FINISHED'}
+
+
+def menu_import_single_fmdl(self, context):
+	self.layout.operator(PES_OT_Import_Single_Fmdl.bl_idname, text="PES FMDL (.fmdl)")
+
+
+def menu_export_single_fmdl(self, context):
+	self.layout.operator(PES_OT_Export_Single_Fmdl.bl_idname, text="PES FMDL (.fmdl)")
+
+
 classes = [
+	PES_OT_Import_Single_Fmdl,
+	PES_OT_Export_Single_Fmdl,
 
 	FDMDL_OT_Import_Main_Stadium,
 	FDMDL_OT_Import_Extra_Stadium,
@@ -5932,6 +6194,8 @@ def register():
 	icons_collections["custom_icons"] = pcoll
 	for c in classes:
 		bpy.utils.register_class(c)
+	bpy.types.TOPBAR_MT_file_import.append(menu_import_single_fmdl)
+	bpy.types.TOPBAR_MT_file_export.append(menu_export_single_fmdl)
 
 	domData = minidom.parse(xml_dir+"PesFoxShader.xml")
 	shaders = [(shader.getAttribute("shader"), shader.getAttribute("technique"), "Shader Type: "+shader.getAttribute("shader")) 
@@ -6087,5 +6351,7 @@ def unregister():
 	for pcoll in icons_collections.values():
 		bpy.utils.previews.remove(pcoll)
 	icons_collections.clear()
+	bpy.types.TOPBAR_MT_file_import.remove(menu_import_single_fmdl)
+	bpy.types.TOPBAR_MT_file_export.remove(menu_export_single_fmdl)
 	for c in classes[::-1]:
 		bpy.utils.unregister_class(c)
